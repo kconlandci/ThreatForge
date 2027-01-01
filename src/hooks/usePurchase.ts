@@ -4,14 +4,20 @@
 // ============================================================
 
 import { useState, useCallback } from "react";
-import { Purchases } from "@revenuecat/purchases-capacitor";
-import { ENTITLEMENT_ID } from "../config/revenuecat";
+import {
+  Purchases,
+  PRODUCT_CATEGORY,
+  PURCHASES_ERROR_CODE,
+  type PurchasesStoreProduct,
+} from "@revenuecat/purchases-capacitor";
+import { ENTITLEMENT_ID, LIFETIME_PRODUCT_ID } from "../config/revenuecat";
 import { setPremiumStatus } from "./usePremiumStatus";
 
 export type PurchaseError =
   | "cancelled"
   | "already_owned"
   | "network"
+  | "unavailable"
   | "unknown";
 
 interface PurchaseResult {
@@ -19,8 +25,28 @@ interface PurchaseResult {
   error?: PurchaseError;
 }
 
+/**
+ * Load the real product from Google Play. The native plugin rejects a
+ * hand-built product (it needs productCategory as well as identifier).
+ *
+ * Google Play looks subscriptions up by subscription ID alone, and returns
+ * one product per base plan, identified as "subscriptionId:basePlanId".
+ */
+async function loadStoreProduct(
+  productId: string
+): Promise<PurchasesStoreProduct | undefined> {
+  const { products } = await Purchases.getProducts({
+    productIdentifiers: [productId.split(":")[0]],
+    type:
+      productId === LIFETIME_PRODUCT_ID
+        ? PRODUCT_CATEGORY.NON_SUBSCRIPTION
+        : PRODUCT_CATEGORY.SUBSCRIPTION,
+  });
+  return products.find((p) => p.identifier === productId);
+}
+
 interface UsePurchase {
-  purchase: (productId: string, isSubscription?: boolean) => Promise<PurchaseResult>;
+  purchase: (productId: string) => Promise<PurchaseResult>;
   restore: () => Promise<PurchaseResult>;
   isPurchasing: boolean;
   isRestoring: boolean;
@@ -34,11 +60,16 @@ export function usePurchase(): UsePurchase {
     async (productId: string): Promise<PurchaseResult> => {
       setIsPurchasing(true);
       try {
+        const product = await loadStoreProduct(productId);
+        if (!product) {
+          console.error(
+            `[ThreatForge] Product not found in Google Play: ${productId}`
+          );
+          return { success: false, error: "unavailable" };
+        }
+
         const { customerInfo } = await Purchases.purchaseStoreProduct({
-          product: {
-            identifier: productId,
-            // Other fields are populated by the SDK at runtime
-          } as never,
+          product,
         });
 
         const isPremium =
@@ -56,18 +87,29 @@ export function usePurchase(): UsePurchase {
         if (err != null && typeof err === "object") {
           const error = err as Record<string, unknown>;
 
-          if (error.userCancelled === true || error.code === "1") {
+          if (
+            error.userCancelled === true ||
+            error.code === PURCHASES_ERROR_CODE.PURCHASE_CANCELLED_ERROR
+          ) {
             return { success: false, error: "cancelled" };
           }
-          if (error.code === "7") {
-            // ITEM_ALREADY_OWNED — grant access
-            await setPremiumStatus(true);
-            return { success: true, error: "already_owned" };
+          if (
+            error.code === PURCHASES_ERROR_CODE.PRODUCT_ALREADY_PURCHASED_ERROR
+          ) {
+            // The screen tells the user to tap Restore, which checks the
+            // entitlement before it unlocks anything.
+            return { success: false, error: "already_owned" };
+          }
+          if (
+            error.code === PURCHASES_ERROR_CODE.NETWORK_ERROR ||
+            error.code === PURCHASES_ERROR_CODE.OFFLINE_CONNECTION_ERROR
+          ) {
+            return { success: false, error: "network" };
           }
         }
 
         console.error("[ThreatForge] Purchase failed:", err);
-        return { success: false, error: "network" };
+        return { success: false, error: "unknown" };
       } finally {
         setIsPurchasing(false);
       }

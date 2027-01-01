@@ -116,6 +116,10 @@ export default function UpgradeScreen() {
       // User cancelled — do nothing
     } else if (result.error === "network") {
       setErrorMsg("Purchase failed — check your connection and try again.");
+    } else if (result.error === "already_owned") {
+      setErrorMsg("You already own this. Tap Restore Purchase to unlock it.");
+    } else if (result.error === "unavailable") {
+      setErrorMsg("This plan is not available right now. Please try again later.");
     } else {
       setErrorMsg("Something went wrong. Please try again.");
     }
